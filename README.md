@@ -46,8 +46,8 @@ data/raw/vllm-0.10.1/
 The public datasets should be placed in:
 
 ```text
-data/datasets/AnsweredQuestions/
-data/datasets/UnansweredQuestions/
+data/datasets/public/AnsweredQuestions/
+data/datasets/public/UnansweredQuestions/
 ```
 
 ### Available Makefile commands
@@ -77,6 +77,8 @@ data/processed/chunks.json
 
 The default maximum chunk size is 2000 characters and can be changed through the command-line argument.
 
+The indexing stage prepares and stores the original source chunks together with their associated metadata. The BM25 index is subsequently constructed from these stored chunks when the retrieval pipeline is initialised.
+
 ### Searching
 
 ```bash
@@ -105,26 +107,34 @@ The model weights are downloaded on the first run if they are not already cached
 
 ```bash
 uv run python -m src search_dataset \
-    data/datasets/AnsweredQuestions/dataset_docs_public.json \
-    --k=5 \
-    --save_directory=outputs/docs
+    --dataset_path data/datasets/public/UnansweredQuestions/dataset_docs_public.json \
+    --k 10 \
+    --save_directory outputs/docs
 ```
 
 The search results are saved as:
 
 ```text
-outputs/docs/student_search_results.json
+outputs/docs/dataset_docs_public.json
 ```
+
+The output filename is derived from the input dataset filename. This allows different datasets to be processed into the same output directory without overwriting one another.
 
 ### Generating answers from saved search results
 
 ```bash
 uv run python -m src answer_dataset \
-    outputs/docs/student_search_results.json \
+    outputs/docs/dataset_docs_public.json \
     --save_directory=outputs/docs
 ```
 
 This reuses the previously retrieved sources rather than performing the entire search again.
+
+The generated answers and their associated source references are saved in:
+
+```text
+outputs/docs/student_search_results_and_answer.json
+```
 
 ### Evaluating retrieval
 
@@ -132,11 +142,13 @@ A local evaluator is included to make development and regression testing easier.
 
 ```bash
 uv run python -m src evaluate \
-    outputs/docs/student_search_results.json \
-    data/datasets/AnsweredQuestions/dataset_docs_public.json
+    outputs/docs/dataset_docs_public.json \
+    data/datasets/public/AnsweredQuestions/dataset_docs_public.json
 ```
 
 The local evaluator is a development tool and does not replace the official Moulinette used during evaluation.
+
+Progress bars are provided during corpus indexing, dataset retrieval and dataset answer generation to make longer operations easier to monitor.
 
 ## System architecture
 
@@ -156,10 +168,13 @@ Chunking
     |-- Text chunker
     |
     v
-Stored chunks
+Stored chunks and metadata
     |
     v
-BM25 index
+BM25 index construction
+    |-- File-path context
+    |-- Hierarchical section context
+    |-- Original chunk content
     |
     v
 User query
@@ -231,9 +246,35 @@ Related blocks are grouped together where the maximum chunk size allows it.
 
 A configurable overlap of 150 characters helps preserve some context between neighbouring chunks within the same section.
 
-During optimisation, section headings were also added as chunk metadata. This allows the retrieval system to understand which section a paragraph belongs to, even when the heading itself is not part of the chunk's text.
+During optimisation, section headings were added as chunk metadata. This allows the retrieval system to understand which section a paragraph belongs to, even when the heading itself is not part of the chunk's text.
 
-The original source text and character indexes remain unchanged.
+This was subsequently extended to preserve the complete hierarchy of parent headings.
+
+For example, consider the following illustrative Markdown structure:
+
+```markdown
+# Quantization
+
+## Supported hardware
+
+### NVIDIA GPUs
+```
+
+A chunk belonging to the final subsection receives the following section metadata:
+
+```text
+Quantization > Supported hardware > NVIDIA GPUs
+```
+
+A stack of headings is maintained while processing the document. When a new heading is encountered, headings at the same or deeper levels are removed before the new heading is added.
+
+Both ATX and Setext Markdown headings are supported.
+
+This prevents unrelated sibling sections from accumulating while preserving the context provided by parent sections.
+
+The advantage is that a chunk can be associated with the wider subject of the document rather than only its immediate subsection.
+
+The original source text, chunk boundaries and character indexes remain unchanged.
 
 ### Why chunk size matters
 
@@ -281,13 +322,19 @@ Implemented in `src/indexing/bm25_builder.py`.
 
 The searchable representation of each chunk includes:
 
-- The filename without its extension.
-- The associated section heading, where available.
+- The components of its file path, without the file extension.
+- The associated hierarchical section heading, where available.
 - The original chunk text.
 
-Adding this information gives the retrieval system additional context without modifying the original source or its character indexes.
+Initially, only the filename was used as additional searchable metadata. However, directory names can also provide useful information about the purpose of a file.
 
-This proved particularly useful when questions referred to a specific file, class or documentation section.
+For example, a file named `overview.md` provides relatively little information on its own. Its parent directories may indicate whether it concerns quantization, deployment or another area of the codebase.
+
+The complete file path therefore provides additional contextual information that would otherwise be discarded.
+
+Adding file-path and section context gives the retrieval system more information without modifying the original source or its character indexes.
+
+The BM25 index is constructed using the default parameters of `BM25Okapi`.
 
 ### Ranking and reranking
 
@@ -295,9 +342,13 @@ Implemented in `src/retrieval/retriever.py`.
 
 BM25 provides an initial relevance score for every chunk.
 
-The strongest candidates are selected for a second ranking stage. The candidate pool contains at least 30 chunks, or more when the requested value of `k` exceeds 30.
+The strongest candidates are selected for a second ranking stage. The candidate pool contains up to 30 chunks when `k` is smaller than or equal to 30, or more when the requested value of `k` exceeds 30, subject to the number of available chunks.
 
 During reranking, the system measures how much of the query is covered by each candidate. Rather than treating every query word as equally important, coverage is weighted using positive inverse document frequency (IDF) values.
+
+Each distinct query token is counted only once when calculating coverage.
+
+The weighted coverage is calculated by dividing the combined positive IDF weights of matching query terms by the total positive IDF weight of the distinct query terms.
 
 The coverage score is then used to calculate a bonus:
 
@@ -306,6 +357,8 @@ adjusted score = BM25 score + bonus
 
 bonus = highest BM25 score * 0.25 * weighted coverage
 ```
+
+The reranking stage uses the same enriched searchable representation as the initial BM25 index, including file-path context, hierarchical section context and original chunk content.
 
 The candidates are sorted again using their adjusted scores, and the requested number of results is returned.
 
@@ -319,6 +372,10 @@ The retrieved chunks are passed to the context-building stage, which prepares th
 
 The token budget ensures that the context, prompt and generated answer fit within the configured limits.
 
+The configured total context window is 32,768 tokens, with 2,048 tokens reserved for answer generation.
+
+If the complete prompt exceeds the available input budget, the lowest-ranked chunks are progressively removed until the prompt fits.
+
 The prompt combines the question with the retrieved context and instructs the model to base its answer on that information.
 
 The default model is Qwen/Qwen3-0.6B, as required by the subject.
@@ -329,34 +386,64 @@ A perfectly worded answer is of little value if it is based on the wrong informa
 
 ## Performance analysis
 
-The following results were measured locally using the supplied public evaluation datasets and an Apple Silicon MacBook Air.
+The system was benchmarked throughout development using the supplied public evaluation datasets.
+
+Initial development and optimisation were performed on an Apple Silicon MacBook Air. Further testing and optimisation were subsequently performed on the school's Linux hardware.
 
 ### Retrieval accuracy
 
-| Dataset | Required Recall@5 | Initial result | Final result |
+| Dataset | Required Recall@5 | Initial result | Final public result |
 |---|---:|---:|---:|
-| Documentation | 80% | 80.00% | 89.00% |
+| Documentation | 80% | 80.00% | 87.00% |
 | Code | 50% | 60.61% | 70.71% |
 
-The final local evaluation covered 100 documentation questions and 99 evaluable code questions.
+The final public evaluation covered 100 documentation questions and 99 evaluable code questions.
+
+The following table provides a more detailed breakdown of the final public retrieval results:
+
+| Dataset | Recall@1 | Recall@3 | Recall@5 | Recall@10 |
+|---|---:|---:|---:|---:|
+| Documentation | 67.00% | 85.00% | 87.00% | 90.00% |
+| Code | 44.44% | 66.67% | 70.71% | 78.79% |
+
+The final public documentation Recall@5 is slightly lower than the highest result observed during development.
+
+However, the final implementation provides improved contextual enrichment and stronger public documentation Recall@1 and Recall@3 compared with the earlier configuration.
+
+The highest score on an individual development benchmark is not necessarily the best indication of how well a retrieval system generalises.
 
 ### System performance
 
-| Measurement | Required limit | Local result |
+Historical development measurements on the Apple Silicon MacBook Air:
+
+| Measurement | Required limit | Historical result |
 |---|---:|---:|
 | Full corpus indexing | 300 seconds | 18.207 seconds |
 | Combined public dataset retrieval | 90 seconds | 26.652 seconds |
 | Indexed chunks | — | 42,060 |
 
-The combined retrieval measurement includes two separate CLI invocations and therefore also includes the initialisation overhead of both retrieval pipelines.
+These measurements were taken before the final file-path and hierarchical heading improvements.
 
-These measurements are local development results. They are not measurements from the school's hardware or the private evaluation datasets.
+Measurements from the final implementation on the school's Linux hardware:
+
+| Measurement | Required limit | Result |
+|---|---:|---:|
+| Full corpus indexing | 300 seconds | 28 seconds |
+| Public documentation retrieval | — | 22.991 seconds |
+| Public code retrieval | — | 24.853 seconds |
+| Combined public dataset retrieval | 90 seconds | 47.844 seconds |
+
+The combined public retrieval measurement includes two separate CLI invocations and therefore also includes the initialisation overhead of both retrieval pipelines.
+
+The timing results from the two hardware environments should not be treated as a direct performance comparison, as they involve different hardware and different stages of the implementation.
 
 ### Optimisation experiments
 
 Getting the initial implementation to work was only part of the project. A significant amount of time was subsequently spent understanding why particular questions failed and whether the retrieval system could be improved without making it unnecessarily complicated.
 
 The experiments were performed incrementally, with benchmarks between changes.
+
+The following results represent measurements using the public evaluation datasets.
 
 | Experiment | Documentation | Code | Decision |
 |---|---:|---:|---|
@@ -369,14 +456,30 @@ The experiments were performed incrementally, with benchmarks between changes.
 | Coverage bonus of 50% | 84.00% | 71.72% | Reverted |
 | IDF-weighted coverage | 86.00% | 70.71% | Retained |
 | Markdown section context | 89.00% | 70.71% | Retained |
+| Content-weighted coverage | 89.00% | 69.70% | Reverted |
+| Reduced BM25 length normalisation | 85.00% | 73.74% | Reverted |
+| Full file-path context | 88.00% | 71.72% | Retained |
+| Hierarchical Markdown headings | 87.00% | 70.71% | Retained |
 
 One of the more useful lessons from these experiments was that an apparently sensible improvement does not necessarily produce a better result.
 
 Increasing the candidate pool, removing more common words and increasing the reranking bonus all seemed reasonable. The measurements, however, gave us reasons not to retain those changes.
 
+Further experiments investigated whether content matches should receive a greater weight than metadata matches during reranking.
+
+This added complexity without providing a measurable improvement in public documentation Recall@5 and was therefore reverted.
+
+Reducing the BM25 length normalisation parameter from 0.75 to 0.50 improved public code retrieval but reduced public documentation retrieval. The default configuration was restored.
+
+The final optimisation stage focused on contextual enrichment rather than further changes to scoring coefficients.
+
+Including the complete file path and preserving parent Markdown headings gave the retrieval system access to information that was already present in the corpus but had previously been discarded during processing.
+
+These changes did not require additional dependencies, embedding models or alterations to the original source content.
+
 Documentation retrieval was given particular attention because its required threshold is considerably higher than that of code retrieval.
 
-The final implementation was selected based on measured performance rather than the number of optimisation techniques it contained.
+The final implementation was selected based on measured performance and the ability to preserve useful contextual information, rather than the number of optimisation techniques it contained or the highest score achieved on a single benchmark.
 
 ## Design decisions and trade-offs
 
@@ -390,15 +493,27 @@ An embedding-based retrieval system could help address this limitation, but woul
 
 ### Separating source content from searchable metadata
 
-Filenames and section headings are useful for retrieval, but inserting them directly into the original chunk text could interfere with source character indexes.
+File paths and section headings are useful for retrieval, but inserting them directly into the original chunk text could interfere with source character indexes.
 
 They are therefore included in the searchable representation while the original source content remains intact.
+
+Hierarchical section metadata also allows a chunk to retain information about its parent sections without having to duplicate large amounts of surrounding source text.
+
+The trade-off is that contextual enrichment introduces additional searchable terms. Some of these terms may be too general to distinguish between individual chunks.
+
+Contextual information therefore needs to be useful without overwhelming the original content.
 
 ### Maintaining separate pipelines
 
 Indexing, searching and answering are deliberately separated.
 
 Searching does not require the language model to be loaded. This reduces unnecessary overhead and makes retrieval considerably easier to test independently.
+
+The current implementation stores the processed chunks but reconstructs the BM25 index when a retrieval pipeline is initialised.
+
+This keeps the stored index format simple and makes changes to tokenisation and retrieval metadata easier to test.
+
+However, it also means that some preparation work is performed repeatedly when the application is invoked through separate CLI commands.
 
 ### Error handling
 
@@ -415,7 +530,10 @@ There are several areas worth investigating further:
 - Preserving parent class and function context when splitting large Python structures.
 - Investigating hybrid retrieval combining BM25 with semantic embeddings.
 - Improving the balance between exact identifier matches and natural-language queries.
-- Exploring more sophisticated reranking techniques.
+- Investigating morphological normalisation to match different grammatical forms of words.
+- Exploring more sophisticated reranking techniques and reducing redundant retrieval results.
+- Persisting prepared retrieval indexes to reduce repeated initialisation costs.
+- Implementing incremental indexing so that unchanged files do not need to be processed again.
 - Expanding automated tests for indexing, retrieval and error handling.
 - Improving answer generation and context selection.
 
@@ -446,7 +564,9 @@ This included discussing architectural decisions, understanding unfamiliar Pytho
 
 Particular emphasis was placed on understanding the individual components and the reasoning behind their implementation rather than simply obtaining a working solution.
 
-Optimisation proposals were tested against the public datasets, and changes were retained or reverted based on their measured results.
+Optimisation proposals were benchmarked incrementally, and changes were retained or reverted based on their measured results.
+
+AI was also used during final evaluation preparation to review the system architecture, explain implementation choices, investigate compatibility issues and identify potential improvements to retrieval accuracy and performance.
 
 ## Final thoughts
 
@@ -454,4 +574,8 @@ The most interesting part of this project was not necessarily getting a language
 
 A considerable amount of the work involved testing, questioning assumptions, investigating failures and occasionally undoing something that had seemed like a perfectly good idea.
 
+One of the most useful discoveries was that improving retrieval does not necessarily require a more complicated algorithm. Sometimes the information needed to improve the result is already available, but has been discarded somewhere along the way.
+
 As it turns out, finding the answer and knowing where to look for it are two very different problems.
+git add README.md
+git commit -m "Update documentation for final retrieval implementation"
