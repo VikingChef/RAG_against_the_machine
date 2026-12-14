@@ -1,0 +1,12 @@
+[flake8]
+max-line-length = 79
+extend-exclude =
+exclude =
+    .git,
+    .venv,
+    __pycache__,
+    .mypy_cache,
+    .pytest_cache,
+    data,
+    outputs
+    moulinette,
