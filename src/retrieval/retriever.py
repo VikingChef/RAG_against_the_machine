@@ -94,20 +94,35 @@ class Retriever:
         for chunk, score in candidates:
             # Use the same searchable content as the index builder
             # so both ranking stages consider the same information.
-            filename = Path(chunk.file_path).stem
+            # Include directory context alongside the filename.
+            file_path = Path(chunk.file_path).with_suffix("")
+            path_context = " ".join(file_path.parts)
+
             heading = chunk.section_heading or ""
-            searchable_text = f"{filename}\n{heading}\n{chunk.text}"
+            searchable_text = f"{path_context}\n{heading}\n{chunk.text}"
             chunk_tokens = set(self.tokenizer.tokenize(searchable_text))
 
             # Find which distinct query terms occur in this chunk.
-            matching_tokens = distinct_query_tokens & chunk_tokens
+            # Distinguish actual content matches from metadata matches.
+            content_tokens = set(self.tokenizer.tokenize(chunk.text))
 
-            # Measure how much of the query's total term importance
-            # is covered, rather than simply counting matching words.
+            matching_tokens = distinct_query_tokens & chunk_tokens
+            content_matches = distinct_query_tokens & content_tokens
+
             if total_weight > 0.0:
-                coverage = (
+                enriched_coverage = (
                     sum(token_weights[token] for token in matching_tokens)
                     / total_weight
+                )
+
+                content_coverage = (
+                    sum(token_weights[token] for token in content_matches)
+                    / total_weight
+                )
+
+                coverage = (
+                    0.5 * enriched_coverage
+                    + 0.5 * content_coverage
                 )
             else:
                 coverage = 0.0

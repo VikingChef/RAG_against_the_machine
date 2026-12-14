@@ -54,14 +54,11 @@ class TextChunker:
                 text=source_file.text,
             )
 
-        # Map section IDs to their original Markdown headings.
-        section_headings: dict[int, str] = {}
-
-        for block in blocks:
-            if block.block_type == "heading":
-                section_headings[block.section_id] = source_file.text[
-                    block.start_index:block.end_index + 1
-                ].strip()
+        # Map section IDs to their complete Markdown heading hierarchy.
+        section_headings = self._build_section_headings(
+            blocks,
+            source_file.text,
+        )
 
         # Combine related blocks before splitting anything that is too large.
         grouped_blocks = self._group_blocks(blocks)
@@ -90,6 +87,49 @@ class TextChunker:
             )
 
         return final_chunks
+
+    def _build_section_headings(
+        self,
+        blocks: list[_TextBlock],
+        text: str,
+    ) -> dict[int, str]:
+        """Build hierarchical context for each Markdown section."""
+
+        section_headings: dict[int, str] = {}
+        heading_stack: list[tuple[int, str]] = []
+
+        for block in blocks:
+            if block.block_type != "heading":
+                continue
+
+            heading_text = text[
+                block.start_index:block.end_index + 1
+            ].strip()
+
+            lines = heading_text.splitlines()
+            first_line = lines[0].strip()
+
+            # Determine the level of an ATX or Setext heading.
+            if self._is_atx_heading(first_line):
+                level = len(first_line) - len(first_line.lstrip("#"))
+                title = first_line.strip("#").strip()
+            else:
+                underline = lines[-1].strip()
+                level = 1 if underline.startswith("=") else 2
+                title = first_line
+
+            # Remove completed sections at the same or deeper level.
+            while heading_stack and heading_stack[-1][0] >= level:
+                heading_stack.pop()
+
+            # Preserve parent headings and append the current heading.
+            heading_stack.append((level, title))
+
+            section_headings[block.section_id] = " > ".join(
+                title for _, title in heading_stack
+            )
+
+        return section_headings
 
     def _parse_text_blocks(
         self,

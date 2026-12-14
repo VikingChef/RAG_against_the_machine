@@ -34,9 +34,12 @@ class BM25Builder:
         for chunk in chunks:
             # Include filename and section context to make chunks easier
             # to find without modifying their original source text.
-            filename = Path(chunk.file_path).stem
+            # Include directory context alongside the filename.
+            file_path = Path(chunk.file_path).with_suffix("")
+            path_context = " ".join(file_path.parts)
+
             heading = chunk.section_heading or ""
-            searchable_text = f"{filename}\n{heading}\n{chunk.text}"
+            searchable_text = f"{path_context}\n{heading}\n{chunk.text}"
 
             # Use the shared tokenizer to prepare each chunk for BM25.
             chunk_tokens = self.tokenizer.tokenize(searchable_text)
