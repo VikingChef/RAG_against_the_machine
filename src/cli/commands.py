@@ -130,7 +130,7 @@ class Commands:
         # Create the destination directory before writing the results.
         destination = Path(save_directory)
         destination.mkdir(parents=True, exist_ok=True)
-        output_path = destination / "student_search_results.json"
+        output_path = destination / Path(dataset_path).name
         DataSetWriter().write(results, output_path)
         print(f"Saved search results to {output_path}")
 
